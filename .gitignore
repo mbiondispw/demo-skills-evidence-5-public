@@ -1,0 +1,2 @@
+# Customer Sources stay out of git: see customer_sources in .demo/settings.yaml.
+/customer-sources/

@@ -1,0 +1,15 @@
+# Demo settings, read by the demo skills. Edit values here, not in skills.
+customer: Northwind Analytics
+demo_date: 2027-03-04
+demo_org:
+  cci: demo
+  sf: northwind-demo
+concurrency_cap: 4
+rlm_base_dev:
+  path: ../rlm-base-dev
+  commit: 76a3b0b9acbc6ff64aa150b7953c5cb6dccec070
+customer_sources:
+  path: customer-sources
+  canonical: Northwind Analytics
+demo_inbox:
+  address_pattern: jane.doe+northwindanalytics_{alias}@example.com

@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# demo-org-write <org> -- <command...>
+#
+# The Org Write wrapper. Runs one Org Write while holding the Org Lock for
+# the Demo Org <org> (the value of demo_org.cci in .demo/settings.yaml).
+# Installed into each demo repo by /demo-setup as .demo/bin/demo-org-write;
+# edit the packaged copy in demo-skills, never the installed one.
+#
+# Lock     A file, ${XDG_CACHE_HOME:-~/.cache}/demo-skills/org-locks/
+#          <org>.lock, created atomically and holding the owner record:
+#          session, Ticket, time, host, process and command. While another
+#          writer holds it, the wrapper waits. It is created with bash's
+#          noclobber (O_EXCL), never with mkdir: uutils mkdir, the default on
+#          Ubuntu 26.04, lets two racing callers both succeed.
+# Stale    The owner process is gone, or the lock has had no owner record for
+#          over a minute. The wrapper prints what it knows and exits 90,
+#          leaving the lock for a person to remove. A reused process ID can
+#          make a stale lock look held; the waiting message names its owner.
+# Release  On normal exit, on failure and on SIGHUP, SIGINT or SIGTERM. A
+#          signal stops the command and every process it started first.
+# CCI      A command whose first word is `cci` (after any `env` and VAR=value
+#          words) runs from a temporary regular clone of the current commit,
+#          removed afterwards. Uncommitted changes are refused (91). Call cci
+#          directly: inside `sh -c "..."` it is not recognised.
+#
+# Session and Ticket come from DEMO_SESSION and DEMO_TICKET, defaulting to
+# the repo path and the number in a branch named like feat/12-pricing.
+#
+# Exit status: the command's own, or
+#   64  usage error
+#   90  stale Org Lock
+#   91  cci refused: uncommitted changes
+#   92  the wrapper could not set up the run (lock, clone)
+#   129, 130, 143  interrupted by SIGHUP, SIGINT or SIGTERM
+set -u
+
+usage() {
+  echo "usage: demo-org-write <org> -- <command...>" >&2
+  exit 64
+}
+
+[ $# -ge 3 ] && [ "$2" = "--" ] || usage
+org=$1
+shift 2
+# The org name becomes a directory name under the cache.
+case "$org" in '' | .* | */*) usage ;; esac
+
+lock_root="${XDG_CACHE_HOME:-$HOME/.cache}/demo-skills/org-locks"
+lock="$lock_root/$org.lock"
+poll="${DEMO_ORG_WRITE_POLL:-2}"
+held=0
+clone_root=
+child=
+
+fail() {
+  echo "demo-org-write: $1" >&2
+  exit "${2:-92}"
+}
+
+cleanup() {
+  [ "$held" = 1 ] && rm -f "$lock"
+  held=0
+  [ -n "$clone_root" ] && rm -rf "$clone_root"
+  clone_root=
+}
+
+# Prints a process and all its descendants, parents first.
+process_tree() {
+  local kid
+  echo "$1"
+  for kid in $(pgrep -P "$1" 2>/dev/null); do process_tree "$kid"; done
+}
+
+# The tree is listed before anything is stopped, so no process is orphaned
+# out of reach. A command that ignores SIGTERM keeps the wrapper waiting.
+on_signal() {
+  trap '' HUP INT TERM
+  if [ -n "$child" ]; then
+    kill -TERM $(process_tree "$child") 2>/dev/null
+    wait "$child" 2>/dev/null
+  fi
+  exit "$1"
+}
+
+trap cleanup EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null)
+toplevel=$(git rev-parse --show-toplevel 2>/dev/null)
+session="${DEMO_SESSION:-${toplevel:-$(pwd -P)}}"
+ticket="${DEMO_TICKET:-$(printf '%s\n' "$branch" | sed -n -E 's@^(.*/)?([0-9]+)-.*@#\2@p')}"
+host=$(hostname 2>/dev/null || uname -n)
+
+is_cci() {
+  local word
+  for word in "$@"; do
+    case "$word" in env | *=*) continue ;; esac
+    [ "$(basename -- "$word")" = cci ]
+    return
+  done
+  return 1
+}
+
+# CCI fails inside a worktree, so a cci command runs from a temporary regular
+# clone of the current commit, on a branch of the same name. Uncommitted
+# changes would not be in the clone, so they are refused.
+run_dir=$PWD
+if is_cci "$@"; then
+  [ -n "$toplevel" ] || fail "a cci command must run inside the demo repo"
+  dirty=$(git status --porcelain) || fail "cannot read the working tree status"
+  if [ -n "$dirty" ]; then
+    printf '%s\n' "$dirty" >&2
+    fail "refusing to run cci: the working tree has uncommitted changes. Commit them first." 91
+  fi
+  commit=$(git rev-parse --verify --quiet HEAD) || fail "a cci command needs at least one commit"
+  prefix=$(git rev-parse --show-prefix)
+  clone_root=$(mktemp -d "${TMPDIR:-/tmp}/demo-org-write.XXXXXX") || fail "cannot create a temporary directory"
+  clone="$clone_root/$(basename -- "$toplevel")"
+  git clone --quiet --no-checkout -- "$toplevel" "$clone" || fail "cannot clone $toplevel"
+  if [ -n "$branch" ]; then
+    git -C "$clone" checkout --quiet -B "$branch" "$commit"
+  else
+    git -C "$clone" checkout --quiet --detach "$commit"
+  fi || fail "cannot check out $commit in the clone"
+  if origin=$(git remote get-url origin 2>/dev/null); then
+    git -C "$clone" remote set-url origin "$origin"
+  fi
+  run_dir="$clone/$prefix"
+fi
+
+# Prints the value of one key=value line of an owner record.
+field() {
+  printf '%s\n' "$2" | sed -n "s/^$1=//p"
+}
+
+# The current owner record, empty when there is none.
+owner_record() {
+  cat "$lock" 2>/dev/null
+}
+
+# Takes the Org Lock: creates the lock file only if it does not exist (bash
+# noclobber opens it with O_EXCL) and writes the owner record into it.
+command_line="$*"
+try_lock() {
+  local record
+  record="session=$session
+ticket=${ticket:-unknown}
+time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+host=$host
+pid=$$
+command=$command_line"
+  (set -C && printf '%s\n' "$record" > "$lock") 2>/dev/null
+}
+
+# Stale: the record names a process on this host that no longer runs, or there
+# has been no record for over a minute. The record is read again before
+# deciding, so a lock released or re-taken meanwhile is never called stale.
+is_stale() {
+  local record=$1 pid
+  if [ -z "$record" ]; then
+    [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ] || return 1
+  else
+    [ "$(field host "$record")" = "$host" ] || return 1
+    pid=$(field pid "$record")
+    case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+    ps -p "$pid" >/dev/null 2>&1 && return 1
+  fi
+  [ -e "$lock" ] && [ "$(owner_record)" = "$record" ]
+}
+
+report_stale() {
+  {
+    if [ -n "$1" ]; then
+      echo "demo-org-write: stale Org Lock on $org: its owner process is gone."
+    else
+      echo "demo-org-write: stale Org Lock on $org: no owner record for over a minute."
+    fi
+    echo "A person must check the Demo Org, then remove $lock."
+    [ -n "$1" ] && printf '%s\n' "$1"
+  } >&2
+  exit 90
+}
+
+mkdir -p "$lock_root" 2>/dev/null
+[ -d "$lock_root" ] || fail "cannot create the Org Lock directory $lock_root"
+waiting=0
+until try_lock; do
+  if [ ! -e "$lock" ]; then
+    # Released meanwhile, or the lock directory is not writable.
+    try_lock && break
+    [ -e "$lock" ] || fail "cannot create the Org Lock $lock"
+  fi
+  [ -f "$lock" ] || fail "the Org Lock path is not a regular file: $lock"
+  record=$(owner_record)
+  is_stale "$record" && report_stale "$record"
+  if [ "$waiting" = 0 ]; then
+    echo "demo-org-write: waiting for the Org Lock on $org, held by:" >&2
+    printf '%s\n' "${record:-(owner record not written yet)}" >&2
+    waiting=1
+  fi
+  sleep "$poll"
+done
+held=1
+
+# The command runs in the background so a signal interrupts `wait` at once,
+# instead of waiting for the command to finish. Bash ignores SIGINT in
+# background commands of a script, so the command is stopped with SIGTERM.
+# Stdin is redirected explicitly to keep it attached to the caller's.
+cd "$run_dir" || fail "cannot enter $run_dir"
+"$@" <&0 &
+child=$!
+wait "$child"
+status=$?
+child=
+cleanup
+exit "$status"
